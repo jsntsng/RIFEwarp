@@ -304,7 +304,8 @@ class CurveCanvas(QWidget):
         self._drag_start_vals: dict = {}      # id(kp) -> (start_out, start_in)
         self._drag_handle_idx = None          # keypoint index whose handle is dragging
         self._drag_axis_lock  = None          # None | 'x' | 'y' while Shift-constraining a kp drag
-        self._anchor_ids: set = set()         # id(kp) for anchors — X locked
+        self._drag_order: list = []           # keypoints sorted by X at press — endpoints are [0] / [-1]
+        self._drag_out_span: float = 1.0      # X view span (frames) frozen at press — see mouseMoveEvent
         self._pre_drag_snapshot = None
         # Live drag readout state — set during keypoint drag, used by paint
         self._drag_cursor_pos: Optional[QPointF] = None
@@ -902,8 +903,15 @@ class CurveCanvas(QWidget):
                     id(kp): (kp.out_frame, kp.in_frame)
                     for kp in self._dragged_kps
                 }
-                # Mark anchors (first/last) — their X is locked
-                self._anchor_ids = {id(kps[0]), id(kps[n-1])}
+                # Remember press-time order so the drag can guard the first/last
+                # keys (they may move on X, but must stay first/last).
+                self._drag_order = kps
+                # Freeze the px->frame scale for this drag. The X view span is
+                # derived from the last key's X, so reading it live per move
+                # event makes it grow as the last key is dragged out, which
+                # throttles outward drags (feedback loop).
+                _lo, _hi = self._view_out_range()
+                self._drag_out_span = (_hi - _lo) or 1.0
                 self._pre_drag_snapshot = copy.deepcopy(self.curve.keypoints)
 
             else:
@@ -1015,7 +1023,7 @@ class CurveCanvas(QWidget):
             r     = self._plot_rect()
             out_lo, out_hi = self._view_out_range()
             in_lo,  in_hi  = self._view_in_range()
-            d_out = (dx/r.width())   * (out_hi-out_lo)
+            d_out = (dx/r.width())   * self._drag_out_span   # frozen at press
             d_in  = -(dy/r.height()) * (in_hi-in_lo)
 
             # Shift = auto axis-lock: constrain the drag to a single axis,
@@ -1035,6 +1043,7 @@ class CurveCanvas(QWidget):
             lock = self._drag_axis_lock
 
             new_frames = set()
+            new_outs = {}
             for kp in self._dragged_kps:
                 s_out, s_in = self._drag_start_vals[id(kp)]
                 # Y (in_frame) — fractional, quantized to 2dp; frozen if X-locked.
@@ -1044,13 +1053,24 @@ class CurveCanvas(QWidget):
                     new_in = round((s_in + d_in) * 100.0) / 100.0
                 new_in = max(0.0, min(float(self._in_total()), new_in))
                 kp.in_frame = new_in
-                # X (out_frame) — integer; frozen if Y-locked or this is an anchor.
-                if id(kp) not in self._anchor_ids:
-                    if lock == 'y':
-                        new_out = round(s_out)
-                    else:
-                        new_out = round(s_out + d_out)
-                    kp.out_frame = float(new_out)
+                # X (out_frame) — integer; frozen if Y-locked.
+                new_outs[id(kp)] = round(s_out) if lock == 'y' else round(s_out + d_out)
+
+            # Endpoint guards: the first/last keys may move on X (head/tail
+            # extension) but must stay first/last, one frame clear of their
+            # neighbour. The first key also can't go below 0.
+            order = self._drag_order
+            if len(order) >= 2:
+                def _x(k):
+                    return new_outs.get(id(k), k.out_frame)
+                first, last = order[0], order[-1]
+                if id(first) in new_outs:
+                    new_outs[id(first)] = max(0, min(new_outs[id(first)], _x(order[1]) - 1))
+                if id(last) in new_outs:
+                    new_outs[id(last)] = max(new_outs[id(last)], _x(order[-2]) + 1)
+
+            for kp in self._dragged_kps:
+                kp.out_frame = float(new_outs[id(kp)])
                 new_frames.add(kp.out_frame)
 
             # Stash cursor pos for the floating drag-readout tooltip.
@@ -1082,7 +1102,7 @@ class CurveCanvas(QWidget):
         self._drag_start_vals = {}
         self._drag_handle_idx = None
         self._drag_axis_lock  = None
-        self._anchor_ids     = set()
+        self._drag_order     = []
         self._rb_active      = False
         self._rb_start       = None
         self._rb_end         = None
@@ -1847,9 +1867,21 @@ class CurveEditor(QWidget):
         try:
             val = int(float(self._in_input.text()))
             rel = val - self.canvas.curve.out_start
-            rel = max(0, min(int(self.canvas._out_total()), rel))
             idx = kps.index(kp)
-            if idx != 0 and idx != len(kps)-1:
+            n   = len(kps)
+            # Guards keep the first/last keys first/last (they may move on X to
+            # extend the head/tail); interior keys stay strictly between them.
+            if n >= 2:
+                if idx == 0:
+                    rel = max(0, min(rel, math.floor(kps[1].out_frame - 1)))
+                elif idx == n - 1:
+                    rel = max(rel, math.ceil(kps[n-2].out_frame + 1))
+                else:
+                    rel = max(math.ceil(kps[0].out_frame + 1),
+                              min(math.floor(kps[n-1].out_frame - 1), rel))
+            else:
+                rel = max(0, rel)
+            if rel != kp.out_frame:
                 self.canvas._push_undo()
                 self.canvas._selected_frames.discard(kp.out_frame)
                 kp.out_frame = float(rel)

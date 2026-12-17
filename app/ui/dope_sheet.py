@@ -64,7 +64,8 @@ class DopeSheetCanvas(QWidget):
         self._drag_start_x: float = 0.0
         self._dragged_kps: list   = []
         self._drag_start_vals: dict = {}
-        self._anchor_ids: set = set()
+        self._drag_order: list = []   # keypoints sorted by X at press; endpoints are [0] / [-1]
+        self._drag_view_span: float = 1.0   # X view span frozen at press (see mouseMoveEvent)
         self._drag_playhead   = False
         self._pre_drag_snapshot = None
         # Undo/redo delegated to curve editor via callbacks set by main_window
@@ -334,7 +335,11 @@ class DopeSheetCanvas(QWidget):
                 id(kp): kp.out_frame
                 for kp in self._dragged_kps
             }
-            self._anchor_ids = {id(kps[0]), id(kps[n-1])}
+            self._drag_order = kps
+            # Freeze px->frame scale for the drag; the unzoomed view span tracks
+            # the last key's X, which would throttle outward endpoint drags.
+            _lo, _hi = self._view_range()
+            self._drag_view_span = (_hi - _lo) or 1.0
             import copy
             self._pre_drag_snapshot = copy.deepcopy(self.curve.keypoints)
 
@@ -376,21 +381,32 @@ class DopeSheetCanvas(QWidget):
         if self._drag_target == TARGET_KP and self._dragged_kps:
             dx        = pos.x() - self._drag_start_x
             r         = self._plot_rect()
-            ot        = self._out_total()
-            lo, hi    = self._view_range()
-            view_span = hi - lo
-            d_out     = (dx / r.width()) * view_span
+            d_out     = (dx / r.width()) * self._drag_view_span   # frozen at press
 
             new_frames = set()
+            new_outs = {id(kp): round(self._drag_start_vals[id(kp)] + d_out)
+                        for kp in self._dragged_kps}
+
+            # Endpoint guards: first/last keys may move (head/tail extension)
+            # but stay first/last, one frame clear of their neighbour; first >= 0.
+            order = self._drag_order
+            if len(order) >= 2:
+                def _x(k):
+                    return new_outs.get(id(k), k.out_frame)
+                first, last = order[0], order[-1]
+                if id(first) in new_outs:
+                    new_outs[id(first)] = max(0, min(new_outs[id(first)], _x(order[1]) - 1))
+                if id(last) in new_outs:
+                    new_outs[id(last)] = max(new_outs[id(last)], _x(order[-2]) + 1)
+                # Interior keys clamp between the (possibly moved) endpoints.
+                lo_x, hi_x = _x(first) + 1, _x(last) - 1
+                for k in order[1:-1]:
+                    if id(k) in new_outs:
+                        new_outs[id(k)] = max(lo_x, min(hi_x, new_outs[id(k)]))
+
             for kp in self._dragged_kps:
-                if id(kp) in self._anchor_ids:
-                    new_frames.add(kp.out_frame)
-                    continue
-                start_out = self._drag_start_vals[id(kp)]
-                new_out   = round(start_out + d_out)
-                new_out   = max(1, min(int(ot) - 1, new_out))
-                kp.out_frame = float(new_out)
-                new_frames.add(float(new_out))
+                kp.out_frame = float(new_outs[id(kp)])
+                new_frames.add(kp.out_frame)
 
             self.curve.keypoints.sort(key=lambda k: k.out_frame)
             self._selected_frames = new_frames
@@ -411,7 +427,7 @@ class DopeSheetCanvas(QWidget):
         self._drag_target    = TARGET_NONE
         self._dragged_kps    = []
         self._drag_start_vals = {}
-        self._anchor_ids     = set()
+        self._drag_order     = []
         self._drag_playhead  = False
         self._rb_active      = False
         self._rb_start       = None
